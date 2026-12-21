@@ -1,4 +1,4 @@
-name: 24/7 OK.ru Simple Stream Bot
+name: Simple Stream Bot
 
 run-name: "OK.ru Live - Ch ${{ inputs.okru_stream_channel }} [${{ inputs.custom_duration || '24/7' }}]"
 
