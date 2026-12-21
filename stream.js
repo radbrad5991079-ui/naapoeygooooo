@@ -1,3 +1,4 @@
+
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
 puppeteer.use(StealthPlugin());
@@ -6,8 +7,11 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn, execSync } = require('child_process');
-const { OBSWebSocket } = require('obs-websocket-js');
+const { spawn, exec, execFileSync } = require('child_process');
+
+// obs-websocket-js import: v5 ke different builds ke liye safe
+const obsLib = require('obs-websocket-js');
+const OBSWebSocket = obsLib.OBSWebSocket || obsLib.default || obsLib;
 
 // =========================================================================================
 // 🛡️ GLOBAL CRASH SHIELD
@@ -15,7 +19,8 @@ const { OBSWebSocket } = require('obs-websocket-js');
 process.on('uncaughtException', (err) => console.error('[💥] UNCAUGHT EXCEPTION:', err.message));
 process.on('unhandledRejection', (reason) => console.error('[💥] UNHANDLED REJECTION:', reason));
 
-const obs = new OBSWebSocket();
+// Har engine restart par naya instance banta hai (reconnect issue fix)
+let obs = new OBSWebSocket();
 
 // =========================================================================================
 // ⚙️ CONFIGURATION & ENV VARIABLES
@@ -28,6 +33,12 @@ const SELECTED_CHANNEL = (process.env.OKRU_STREAM_ID || '1').trim();
 
 // const FORCE_REFRESH_MS = 9 * 60 * 1000;
 const FORCE_REFRESH_MS = 900000000 * 60 * 1000;
+
+// Health monitor tuning
+const STALE_MANIFEST_MS = 60000;      // itni der same media-sequence rahe to stale
+const NET_ERROR_LIMIT = 8;            // lagataar itne segment errors par failover
+const VISUAL_FREEZE_MS = 25000;       // screen bilkul same rahe to frozen
+const ENABLE_LOOP_DETECT = false;     // scoreboard/ticker streams par false positive deta hai
 
 const NO_REFRESH_DOMAINS = [
     'youtube.com', 'facebook.com', 'streamed.pk', 'cricstreams.',
@@ -124,34 +135,19 @@ let obsProcess = null;
 // =========================================================================================
 // 📊 3-PILLAR HEALTH MONITOR STATE (Network + Manifest + Visual Hash)
 // =========================================================================================
-let netStats = {
-    lastSegmentOkTime: Date.now(),
-    segmentErrorCount: 0,
-    lastHttpStatus: 200,
-    lastMediaSeq: null,
-    lastSeqAdvanceTime: Date.now(),
-    staleManifestCount: 0,
-    programDateTimeLagSec: 0,
-    seenManifest: false
-};
-
-let visualStats = {
-    lastCheckTime: 0,
-    lastHash: null,
-    sameHashSince: Date.now(),
-    recentHashes: [] // Rolling window for repeat/loop detection
-};
+let netStats = {};
+let visualStats = {};
 
 function resetMonitorStats() {
     netStats = {
         lastSegmentOkTime: Date.now(),
-        segmentErrorCount: 0,
+        segmentErrorCount: 0,   // sirf segment success se reset hota hai
+        manifestErrorCount: 0,  // sirf manifest success se reset hota hai
         lastHttpStatus: 200,
         lastMediaSeq: null,
         lastSeqAdvanceTime: Date.now(),
-        staleManifestCount: 0,
-        programDateTimeLagSec: 0,
-        seenManifest: false
+        seenManifest: false,
+        programDateTimeLagSec: 0
     };
     visualStats = {
         lastCheckTime: 0,
@@ -160,6 +156,7 @@ function resetMonitorStats() {
         recentHashes: []
     };
 }
+resetMonitorStats();
 
 console.log(`[🚀] Engine Locked: ${RES_W}x${RES_H} @ ${BITRATE}kbps | Channel: ${SELECTED_CHANNEL}`);
 console.log(`[📋] Loaded ${urlList.length} URLs for Failover:`, urlList);
@@ -212,14 +209,26 @@ function setupOBSConfig() {
 }
 
 // =========================================================================================
-// 🪟 HIDE OBS WINDOW & FORCE CHROME ON TOP (X11 / Xvfb Fix)
+// 🪟 HIDE OBS WINDOW & FORCE CHROME ON TOP (async - event loop block nahi karta)
 // =========================================================================================
+let windowFixBusy = false;
 function keepChromeOnTopAndHideOBS() {
-    try {
-        execSync('xdotool search --name "OBS" windowmove 5000 5000 windowminimize || true', { stdio: 'ignore' });
-        execSync(`xdotool search --onlyvisible --class "chrome" windowmove 0 0 windowsize ${RES_W} ${RES_H} windowactivate || true`, { stdio: 'ignore' });
-        execSync('wmctrl -a "Chrome" || true', { stdio: 'ignore' });
-    } catch (e) {}
+    if (windowFixBusy) return;
+    windowFixBusy = true;
+    const cmd =
+        'xdotool search --name "OBS" windowmove 5000 5000 windowminimize 2>/dev/null; ' +
+        `xdotool search --onlyvisible --class "chrome" windowmove 0 0 windowsize ${RES_W} ${RES_H} windowactivate 2>/dev/null; ` +
+        'wmctrl -a "Chrome" 2>/dev/null; true';
+    exec(cmd, { timeout: 5000 }, () => { windowFixBusy = false; });
+}
+
+// URL ko path ki extension se classify karta hai (".tsn.com" jaisi domains par false match nahi)
+function classifyStreamUrl(url) {
+    let p = url;
+    try { p = new URL(url).pathname.toLowerCase(); } catch (e) { p = url.split('?')[0]; }
+    if (/\.(m3u8|mpd)$/.test(p)) return 'manifest';
+    if (/\.(ts|m4s|aac|mp4|m4a|m4v)$/.test(p)) return 'segment';
+    return null;
 }
 
 // =========================================================================================
@@ -235,38 +244,36 @@ async function setupPageProtections(p) {
             req.continue().catch(() => {});
         });
 
-        // 📡 CHECK #1 & #3A: Network Status + HLS Manifest Sequence & Program-Date-Time
         p.on('response', async (res) => {
             try {
                 const url = res.url().toLowerCase();
                 const status = res.status();
-                const isManifest = url.includes('.m3u8') || url.includes('.mpd');
-                const isSegment = url.includes('.ts') || url.includes('.m4s') || url.includes('.aac') || url.includes('.mp4');
+                const kind = classifyStreamUrl(url);
+                const isManifest = kind === 'manifest';
+                const isSegment = kind === 'segment';
 
                 if (isManifest || isSegment) {
                     netStats.lastHttpStatus = status;
                     if (status >= 200 && status < 400) {
                         netStats.lastSegmentOkTime = Date.now();
-                        netStats.segmentErrorCount = 0;
+                        if (isManifest) netStats.manifestErrorCount = 0;
+                        else netStats.segmentErrorCount = 0;
                     } else if (status >= 400) {
-                        netStats.segmentErrorCount++;
+                        if (isManifest) netStats.manifestErrorCount++;
+                        else netStats.segmentErrorCount++;
                     }
                 }
 
-                // Parse HLS .m3u8 for #EXT-X-MEDIA-SEQUENCE & #EXT-X-PROGRAM-DATE-TIME
-                if (url.includes('.m3u8') && status >= 200 && status < 300) {
+                if (isManifest && url.includes('.m3u8') && status >= 200 && status < 300) {
                     const text = await res.text().catch(() => '');
                     if (text && text.includes('#EXTM3U')) {
                         const seqMatch = text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/i);
                         if (seqMatch) {
                             netStats.seenManifest = true;
                             const seq = parseInt(seqMatch[1], 10);
-                            if (netStats.lastMediaSeq !== null && seq === netStats.lastMediaSeq) {
-                                netStats.staleManifestCount++;
-                            } else {
+                            if (netStats.lastMediaSeq === null || seq !== netStats.lastMediaSeq) {
                                 netStats.lastMediaSeq = seq;
                                 netStats.lastSeqAdvanceTime = Date.now();
-                                netStats.staleManifestCount = 0;
                             }
                         }
 
@@ -285,10 +292,13 @@ async function setupPageProtections(p) {
         });
 
         p.on('requestfailed', (req) => {
-            const url = req.url().toLowerCase();
-            if (url.includes('.m3u8') || url.includes('.ts') || url.includes('.m4s')) {
-                netStats.segmentErrorCount++;
-            }
+            const kind = classifyStreamUrl(req.url().toLowerCase());
+            if (!kind) return;
+            // Player khud request cancel kare (quality switch etc.) to error nahi
+            const errText = (req.failure && req.failure() && req.failure().errorText) || '';
+            if (errText.includes('ERR_ABORTED')) return;
+            if (kind === 'manifest') netStats.manifestErrorCount++;
+            else netStats.segmentErrorCount++;
         });
 
         await p.evaluateOnNewDocument(() => {
@@ -342,7 +352,6 @@ async function lockAndPlayVideo(p) {
             await new Promise(r => setTimeout(r, 2000));
         }
 
-        // Click Play / Live / Unmute across all frames
         for (let attempt = 0; attempt < 8; attempt++) {
             let playing = false;
             for (const frame of p.frames()) {
@@ -368,7 +377,6 @@ async function lockAndPlayVideo(p) {
             await new Promise(r => setTimeout(r, 1500));
         }
 
-        // Continuous 1s Lock: Fullscreen + Auto-Unpause if Live Pauses + Click Live Button
         for (const frame of p.frames()) {
             if (frame.isDetached()) continue;
             await frame.evaluate((audioEnabled) => {
@@ -380,14 +388,12 @@ async function lockAndPlayVideo(p) {
 
                     const v = document.querySelector('video');
                     if (v) {
-                        // 1. Detect if Live is Paused -> Auto Play & Click Live Edge
                         if (v.paused) {
                             v.play().catch(() => {});
                             const resumeSelectors = '.jw-icon-display, .jw-icon-playback, button[data-plyr="play"], .vjs-play-control, .vjs-big-play-button, .fp-play';
                             document.querySelectorAll(resumeSelectors).forEach(btn => { try { btn.click(); } catch(e){} });
                         }
 
-                        // Click "Live" button if stream falls behind live edge (e.g., DVR mode)
                         const liveBtns = document.querySelectorAll('.jw-icon-live, .vjs-live-control, [class*="live-button"], [aria-label*="Live"]');
                         liveBtns.forEach(btn => {
                             const cls = (btn.className || '').toString().toLowerCase();
@@ -407,7 +413,6 @@ async function lockAndPlayVideo(p) {
                         }
                     }
 
-                    // Maximize child player iframe if this frame hosts nested iframes
                     const iframes = Array.from(document.querySelectorAll('iframe'));
                     let best = null, maxArea = 5000;
                     iframes.forEach(f => {
@@ -425,7 +430,7 @@ async function lockAndPlayVideo(p) {
 }
 
 // =========================================================================================
-// 🖼️ CHECK #3B: VISUAL FRAME HASH FREEZE & REPEAT-LOOP DETECTION
+// 🖼️ CHECK #3B: VISUAL FRAME HASH FREEZE (& optional repeat-loop detection)
 // =========================================================================================
 async function checkVisualFreshness(p) {
     const now = Date.now();
@@ -435,37 +440,26 @@ async function checkVisualFreshness(p) {
     visualStats.lastCheckTime = now;
 
     try {
-        // Capture lightweight low-res JPEG buffer from browser viewport
-        const buf = await p.screenshot({
-            type: 'jpeg',
-            quality: 25,
-            clip: {
-                x: Math.floor(RES_W * 0.15),
-                y: Math.floor(RES_H * 0.15),
-                width: Math.floor(RES_W * 0.7),
-                height: Math.floor(RES_H * 0.7)
-            }
-        });
-
+        // clip hata diya: kiosk/fullscreen me clip kabhi kabhi fail hota tha
+        const buf = await p.screenshot({ type: 'jpeg', quality: 20 });
         const frameHash = crypto.createHash('md5').update(buf).digest('hex').slice(0, 12);
 
-        // 1. Exact Visual Freeze Check
         if (visualStats.lastHash === frameHash) {
             const frozenMs = now - visualStats.sameHashSince;
-            if (frozenMs > 18000) {
+            if (frozenMs > VISUAL_FREEZE_MS) {
                 return { visualStatus: 'VISUAL_FROZEN', frozenSec: Math.round(frozenMs / 1000), hash: frameHash };
             }
         } else {
             visualStats.lastHash = frameHash;
             visualStats.sameHashSince = now;
 
-            // 2. Content Loop / Repeat Check (Track distinct frame transitions)
-            visualStats.recentHashes.push(frameHash);
-            if (visualStats.recentHashes.length > 18) visualStats.recentHashes.shift();
-
-            const occurrences = visualStats.recentHashes.filter(h => h === frameHash).length;
-            if (occurrences >= 5) {
-                return { visualStatus: 'CONTENT_LOOP', hash: frameHash };
+            if (ENABLE_LOOP_DETECT) {
+                visualStats.recentHashes.push(frameHash);
+                if (visualStats.recentHashes.length > 24) visualStats.recentHashes.shift();
+                const occurrences = visualStats.recentHashes.filter(h => h === frameHash).length;
+                if (occurrences >= 8) {
+                    return { visualStatus: 'CONTENT_LOOP', hash: frameHash };
+                }
             }
         }
 
@@ -476,7 +470,7 @@ async function checkVisualFreshness(p) {
 }
 
 // =========================================================================================
-// 💓 CHECK #2: PLAYBACK HEALTH & COMBINED WATCHDOG
+// 💓 CHECK #2: PLAYBACK HEALTH
 // =========================================================================================
 async function checkStreamHealth(p) {
     if (!p) return { status: 'DEAD' };
@@ -493,28 +487,15 @@ async function checkStreamHealth(p) {
                             ? v.getVideoPlaybackQuality().totalVideoFrames
                             : (v.webkitDecodedFrameCount || 0);
 
-                        // Check if live video is paused -> trigger immediate resume
                         if (v.paused) {
                             v.play().catch(() => {});
                             const btns = document.querySelectorAll('.jw-icon-display, .jw-icon-live, .vjs-play-control, .vjs-live-control, button[data-plyr="play"]');
                             btns.forEach(b => { try { b.click(); } catch(e){} });
-                            return {
-                                status: 'PAUSED_RESUMING',
-                                paused: true,
-                                readyState: v.readyState,
-                                currentTime: v.currentTime,
-                                frames
-                            };
+                            return { status: 'PAUSED_RESUMING', paused: true, readyState: v.readyState, currentTime: v.currentTime, frames };
                         }
 
                         if (v.readyState >= 2 || frames > 0) {
-                            return {
-                                status: 'HEALTHY',
-                                paused: false,
-                                readyState: v.readyState,
-                                currentTime: v.currentTime,
-                                frames
-                            };
+                            return { status: 'HEALTHY', paused: false, readyState: v.readyState, currentTime: v.currentTime, frames };
                         }
                         return null;
                     }),
@@ -558,10 +539,21 @@ async function loadCurrentUrl(reason) {
     try { await obs.call('SetCurrentProgramScene', { sceneName: 'MainScene' }); } catch (e) {}
 }
 
+// =========================================================================================
+// 🐕 WATCHDOG
+// =========================================================================================
 async function startWatchdog() {
     let lastTime = -1, lastFrames = -1, lastWallClock = Date.now();
     let freezeStart = Date.now(), urlStart = Date.now();
     let deadStrikes = 0, ticks = 0;
+
+    const failover = async (reason) => {
+        currentUrlIndex = (currentUrlIndex + 1) % urlList.length;
+        await loadCurrentUrl(reason);
+        freezeStart = Date.now(); urlStart = Date.now();
+        lastTime = -1; lastFrames = -1; lastWallClock = Date.now();
+        deadStrikes = 0;
+    };
 
     while (true) {
         if (!browser || !browser.isConnected()) throw new Error('Browser disconnected');
@@ -570,15 +562,20 @@ async function startWatchdog() {
         const currentUrl = urlList[currentUrlIndex];
         const health = await checkStreamHealth(page);
 
-        // 1. Evaluate Network & HLS Manifest Freshness
+        // 1. Network & Manifest state (har tick par, health se independent)
         let networkState = 'OK';
-        if (netStats.segmentErrorCount >= 6) {
+        if (netStats.segmentErrorCount >= NET_ERROR_LIMIT || netStats.manifestErrorCount >= NET_ERROR_LIMIT) {
             networkState = `NET_ERROR_${netStats.lastHttpStatus}`;
-        } else if (netStats.seenManifest && (Date.now() - netStats.lastSeqAdvanceTime > 25000)) {
+        } else if (netStats.seenManifest && (Date.now() - netStats.lastSeqAdvanceTime > STALE_MANIFEST_MS)) {
             networkState = 'STALE_MANIFEST';
         }
 
-        // 2. Evaluate Playback & Visual Freshness
+        // Network fail ho to health se pehle hi failover
+        if (networkState !== 'OK') {
+            await failover(`NETWORK/MANIFEST FAIL (${networkState})`);
+            continue;
+        }
+
         if (health.status === 'HEALTHY' || health.status === 'PAUSED_RESUMING') {
             deadStrikes = 0;
 
@@ -587,45 +584,30 @@ async function startWatchdog() {
                 await lockAndPlayVideo(page);
             }
 
-            // Calculate playback speed ratio
             const now = Date.now();
             const wallElapsed = (now - lastWallClock) / 1000;
             const timeDelta = lastTime !== -1 ? Math.abs(health.currentTime - lastTime) : wallElapsed;
             const speedRatio = wallElapsed > 0 ? (timeDelta / wallElapsed).toFixed(2) : '1.00';
             lastWallClock = now;
 
-            // Frame or Time moving forward OR backward means player decoder is active
             const framesMoved = (lastFrames === -1) || (health.frames !== lastFrames);
             const timeMoved = (lastTime === -1) || (health.currentTime !== lastTime);
             const isMoving = framesMoved || timeMoved;
 
-            // Run Check #3: Visual Perceptual Hash Check (catches stuck frames & replay loops)
             const visualCheck = await checkVisualFreshness(page);
 
             if (!isMoving) {
                 if (Date.now() - freezeStart > 18000) {
-                    currentUrlIndex = (currentUrlIndex + 1) % urlList.length;
-                    await loadCurrentUrl('PLAYBACK FROZEN (No Frame/Time Movement for 18s)');
-                    freezeStart = Date.now(); urlStart = Date.now(); lastTime = -1; lastFrames = -1;
+                    await failover('PLAYBACK FROZEN (No Frame/Time Movement for 18s)');
                     continue;
                 }
             } else if (visualCheck.visualStatus === 'VISUAL_FROZEN') {
-                currentUrlIndex = (currentUrlIndex + 1) % urlList.length;
-                await loadCurrentUrl(`VISUAL SCREEN FROZEN (${visualCheck.frozenSec}s Static Frame)`);
-                freezeStart = Date.now(); urlStart = Date.now(); lastTime = -1; lastFrames = -1;
+                await failover(`VISUAL SCREEN FROZEN (${visualCheck.frozenSec}s Static Frame)`);
                 continue;
             } else if (visualCheck.visualStatus === 'CONTENT_LOOP') {
-                currentUrlIndex = (currentUrlIndex + 1) % urlList.length;
-                await loadCurrentUrl('FRESHNESS FAIL (Repeating Visual Loop Detected)');
-                freezeStart = Date.now(); urlStart = Date.now(); lastTime = -1; lastFrames = -1;
-                continue;
-            } else if (networkState === 'STALE_MANIFEST' || networkState.startsWith('NET_ERROR')) {
-                currentUrlIndex = (currentUrlIndex + 1) % urlList.length;
-                await loadCurrentUrl(`NETWORK/MANIFEST FAIL (${networkState})`);
-                freezeStart = Date.now(); urlStart = Date.now(); lastTime = -1; lastFrames = -1;
+                await failover('FRESHNESS FAIL (Repeating Visual Loop Detected)');
                 continue;
             } else {
-                // All 3 Checks Healthy!
                 lastTime = health.currentTime;
                 lastFrames = health.frames;
                 freezeStart = Date.now();
@@ -650,10 +632,7 @@ async function startWatchdog() {
             deadStrikes++;
             console.log(`[⚠️] Stream Unhealthy (${health.status} | Net: ${networkState}) - Strike ${deadStrikes}/1`);
             if (deadStrikes >= 1) {
-                deadStrikes = 0;
-                currentUrlIndex = (currentUrlIndex + 1) % urlList.length;
-                await loadCurrentUrl('1 STRIKE -> FAILOVER NEXT URL');
-                freezeStart = Date.now(); urlStart = Date.now(); lastTime = -1; lastFrames = -1;
+                await failover('1 STRIKE -> FAILOVER NEXT URL');
             }
         }
 
@@ -668,7 +647,12 @@ async function startEngine() {
     console.log('[*] Configuring & Starting OBS Studio...');
     setupOBSConfig();
 
+    // Naya OBS WebSocket instance har restart par
+    try { await obs.disconnect(); } catch (e) {}
+    obs = new OBSWebSocket();
+
     obsProcess = spawn('obs', ['--startstreaming', '--minimize-to-tray', '--disable-updater']);
+    obsProcess.on('error', (e) => console.error('[OBS Spawn Error]:', e.message));
 
     obsProcess.stdout.on('data', (data) => {
         const line = data.toString().trim();
@@ -745,7 +729,11 @@ async function cleanup() {
     try { await obs.disconnect(); } catch (e) {}
     if (browser) { try { await browser.close(); } catch (e) {} browser = null; }
     if (obsProcess) { try { obsProcess.kill('SIGKILL'); } catch (e) {} obsProcess = null; }
-    try { execSync('pkill -9 obs chrome ffplay || true', { stdio: 'ignore' }); } catch (e) {}
+    // Shell ke bina, har process alag: "pkill -f chrome" shell ko hi maar deta tha
+    // (shell ki apni command line me "chrome" hota hai). -x = exact process name.
+    for (const name of ['obs', 'chrome', 'chromium', 'ffplay']) {
+        try { execFileSync('pkill', ['-9', '-x', name], { stdio: 'ignore' }); } catch (e) {}
+    }
 }
 
 // =========================================================================================
@@ -754,10 +742,6 @@ async function cleanup() {
 const RAW_DURATION = (process.env.CUSTOM_DURATION || '24/7').trim();
 const MAX_SINGLE_RUN_MS = 21000000; // 5h 50m (350 mins) - GitHub 6h hard limit se 10m pehle handover
 
-/**
- * Parses formats like: "24/7", "10h", "1h 10min", "0h 10min", "2h 30m 15s", "45m", "90"
- * Returns total milliseconds, or null if 24/7 (infinite).
- */
 function parseFlexibleDuration(input) {
     if (!input) return null;
     const str = input.toLowerCase().trim();
@@ -766,7 +750,6 @@ function parseFlexibleDuration(input) {
     let totalMs = 0;
     let matched = false;
 
-    // Match all patterns like "1h", "10min", "30s", "2.5hrs"
     const regex = /(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)/g;
     let match;
     while ((match = regex.exec(str)) !== null) {
@@ -778,7 +761,7 @@ function parseFlexibleDuration(input) {
         else if (unit.startsWith('s')) totalMs += val * 1000;
     }
 
-    // Fallback: agar user ne sirf number likha ho jaise "120" -> treat as minutes
+    // Sirf number likha ho (jaise "120") -> minutes
     if (!matched && /^\d+(\.\d+)?$/.test(str)) {
         totalMs = parseFloat(str) * 60 * 1000;
         matched = true;
@@ -787,9 +770,6 @@ function parseFlexibleDuration(input) {
     return (matched && totalMs > 0) ? Math.round(totalMs) : null;
 }
 
-/**
- * Converts milliseconds back into clean human-readable format for next workflow (e.g., "4h 10m")
- */
 function formatMsToDurationString(ms) {
     const totalSeconds = Math.max(1, Math.round(ms / 1000));
     const hours = Math.floor(totalSeconds / 3600);
@@ -804,51 +784,83 @@ function formatMsToDurationString(ms) {
 }
 
 /**
- * Safely triggers the next GitHub Actions run and passes ALL inputs + remaining duration
+ * Next GitHub Actions run trigger. Fail hone par retry karta hai
+ * aur handover fail ho to current stream ko zinda rakhta hai (band nahi karta).
  */
-function triggerNextWorkflow(nextDurationValue) {
+function triggerNextWorkflow(nextDurationValue, attempt = 1) {
+    const MAX_ATTEMPTS = 4;
+    console.log(`\n[🔄] Handover Initiated (attempt ${attempt}/${MAX_ATTEMPTS}) -> custom_duration="${nextDurationValue}"...`);
+
+    const args = [
+        'workflow', 'run', 'main.yml',
+        '-f', `target_urls=${process.env.TARGET_URLS || ''}`,
+        '-f', `okru_stream_channel=${SELECTED_CHANNEL}`,
+        '-f', `server_selection=${SERVER_SELECTION}`,
+        '-f', `stream_quality=${selectedQuality}`,
+        '-f', `proxy_engine=${PROXY_ENGINE}`,
+        '-f', `enable_stream_audio=${process.env.ENABLE_STREAM_AUDIO || 'ON'}`,
+        '-f', `custom_duration=${nextDurationValue}`,
+        '-f', `end_at=${process.env.END_AT || ''}`
+    ];
+
+    let settled = false;
+    const retryOrGiveUp = (why) => {
+        if (attempt < MAX_ATTEMPTS) {
+            console.error(`[⚠️] Handover failed (${why}). Retrying in 30s...`);
+            setTimeout(() => triggerNextWorkflow(nextDurationValue, attempt + 1), 30000);
+        } else {
+            console.error(`[❌] Handover failed after ${MAX_ATTEMPTS} attempts (${why}). Current stream chalti rahegi jab tak runner band na ho.`);
+            console.error('[ℹ️] Check: gh CLI installed? GH_TOKEN set? workflow me "permissions: actions: write" hai?');
+        }
+    };
+
+    let res;
     try {
-        console.log(`\n[🔄] Handover Initiated -> Launching Next Action with custom_duration="${nextDurationValue}"...`);
-        const args = [
-            'workflow', 'run', 'main.yml',
-            '-f', `target_urls=${process.env.TARGET_URLS || ''}`,
-            '-f', `okru_stream_channel=${SELECTED_CHANNEL}`,
-            '-f', `server_selection=${SERVER_SELECTION}`,
-            '-f', `stream_quality=${selectedQuality}`,
-            '-f', `proxy_engine=${PROXY_ENGINE}`,
-            '-f', `enable_stream_audio=${process.env.ENABLE_STREAM_AUDIO || 'ON'}`,
-            '-f', `custom_duration=${nextDurationValue}`
-        ];
-        const res = spawn('gh', args, { stdio: 'inherit' });
-        res.on('close', (code) => {
-            console.log(`[+] Next workflow triggered (Exit Code: ${code}). Keeping current stream alive for 60s overlap...`);
-            setTimeout(async () => {
-                try { await obs.call('StopStream'); } catch (e) {}
-                await cleanup();
-                process.exit(0);
-            }, 60000);
-        });
+        res = spawn('gh', args, { stdio: 'inherit' });
     } catch (e) {
-        console.error('[⚠️] Failed to trigger next workflow:', e.message);
+        return retryOrGiveUp(e.message);
     }
+
+    res.on('error', (e) => {
+        if (settled) return;
+        settled = true;
+        retryOrGiveUp(e.message);
+    });
+
+    res.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        if (code !== 0) return retryOrGiveUp(`exit code ${code}`);
+
+        console.log('[+] Next workflow triggered. Keeping current stream alive for 60s overlap...');
+        setTimeout(async () => {
+            try { await obs.call('StopStream'); } catch (e) {}
+            await cleanup();
+            process.exit(0);
+        }, 60000);
+    });
 }
 
-const totalRequestedMs = parseFlexibleDuration(RAW_DURATION);
+const END_AT = parseInt(process.env.END_AT || '', 10);
+let totalRequestedMs = parseFlexibleDuration(RAW_DURATION);
+if (!isNaN(END_AT) && END_AT > 0) {
+    totalRequestedMs = END_AT - Date.now();
+    if (totalRequestedMs <= 0) {
+        console.log('[🛑] End time already passed. Exiting.');
+        process.exit(0);
+    }
+    console.log(`[⏱️] Absolute END_AT set -> ${formatMsToDurationString(totalRequestedMs)} remaining`);
+}
 
 if (totalRequestedMs === null) {
-    // =========================================================================
     // MODE 1: 24/7 INFINITE STREAM
-    // =========================================================================
     console.log(`[♾️] Duration Mode: 24/7 Infinite | Current Runner will hand over after 5h 50m.`);
     setTimeout(() => {
         triggerNextWorkflow('24/7');
     }, MAX_SINGLE_RUN_MS);
 
 } else if (totalRequestedMs <= MAX_SINGLE_RUN_MS) {
-    // =========================================================================
-    // MODE 2: SHORT/MEDIUM DURATION (<= 5h 50m, e.g. "0h 10min", "1h 10min", "4h 10m")
-    // Stops cleanly in THIS runner without triggering a new workflow!
-    // =========================================================================
+    // MODE 2: SHORT/MEDIUM DURATION (<= 5h 50m) - isi runner me stop
     console.log(`[⏱️] Duration Mode: Fixed (${RAW_DURATION} -> ${formatMsToDurationString(totalRequestedMs)}) | Stream will STOP completely when timer ends.`);
     setTimeout(async () => {
         console.log(`\n[🛑] Target Duration (${RAW_DURATION}) Reached! Stopping OBS & Ending Action...`);
@@ -858,10 +870,7 @@ if (totalRequestedMs === null) {
     }, totalRequestedMs);
 
 } else {
-    // =========================================================================
-    // MODE 3: LONG DURATION (> 5h 50m, e.g. "10h", "12h 30min")
-    // Runs 5h 50m now, subtracts 5h 50m, and passes remaining time (e.g. "4h 10m") to next Action!
-    // =========================================================================
+    // MODE 3: LONG DURATION (> 5h 50m) - baqi waqt next Action ko pass
     const remainingMs = totalRequestedMs - MAX_SINGLE_RUN_MS;
     const nextDurationStr = formatMsToDurationString(remainingMs);
     console.log(`[⏱️] Duration Mode: Long Relay (${RAW_DURATION} total) | Running 5h 50m now, then passing "${nextDurationStr}" to Next Action!`);
@@ -881,3 +890,4 @@ if (totalRequestedMs === null) {
         }
     }
 })();
+
