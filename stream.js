@@ -690,22 +690,25 @@ async function startEngine() {
 
     const useRealChrome = fs.existsSync('/usr/bin/google-chrome');
 
+
+
+
+
+
+
+
+
+
+    
+
     const args = [
         '--no-sandbox',
         '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
-        '--no-first-run',
-        '--no-default-browser-check',
-        '--disable-infobars',
+        '--autoplay-policy=no-user-gesture-required',
         `--window-size=${RES_W},${RES_H}`,
         '--window-position=0,0',
-        '--kiosk',
-        '--start-fullscreen',
-        '--autoplay-policy=no-user-gesture-required',
-        '--disable-blink-features=AutomationControlled',
-        '--disable-background-timer-throttling',
-        '--disable-renderer-backgrounding',
-        '--disable-backgrounding-occluded-windows'
+        '--kiosk'
     ];
 
     if (PROXY_ENGINE.includes('Cloudflare')) {
@@ -713,20 +716,41 @@ async function startEngine() {
     }
 
     const ublockPath = path.join(process.cwd(), 'ublock-lite');
-    if (!useRealChrome && fs.existsSync(path.join(ublockPath, 'manifest.json'))) {
+    if (fs.existsSync(path.join(ublockPath, 'manifest.json'))) {
         args.push(`--disable-extensions-except=${ublockPath}`);
         args.push(`--load-extension=${ublockPath}`);
         console.log('[🛡️] uBlock Origin Lite MV3 Extension Loaded!');
     }
 
+    // Official Google Chrome use karein (isme Widevine CDM built-in hota hai)
+    const chromePath = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'].find(p => fs.existsSync(p));
+    console.log('[🌐] Launching Chrome from:', chromePath || 'Puppeteer Bundled (Widevine missing!)');
+
     browser = await puppeteer.launch({
         headless: false,
-        executablePath: useRealChrome ? '/usr/bin/google-chrome' : undefined,
-        userDataDir: chromeProfileDir,
+        executablePath: chromePath || undefined,
         defaultViewport: null,
         ignoreDefaultArgs: ['--enable-automation'],
         args
     });
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    
 
     page = (await browser.pages())[0];
 
