@@ -529,6 +529,21 @@ async function loadCurrentUrl(reason) {
         keepChromeOnTopAndHideOBS();
         await showLoadingOverlay(page, "CONNECTING STREAM", `Server ${currentUrlIndex + 1} of ${urlList.length}`);
         await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+
+        const widevineStatus = await page.evaluate(async () => {
+            if (!navigator.requestMediaKeySystemAccess) return 'EME_API_MISSING';
+            try {
+                const access = await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+                    initDataTypes: ['cenc'],
+                    videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }]
+                }]);
+                return `SUPPORTED (keySystem: ${access.keySystem})`;
+            } catch (e) {
+                return `NOT_SUPPORTED (${e.name}: ${e.message})`;
+            }
+        });
+        console.log('[🔐] Widevine Check:', widevineStatus);
+
         await showLoadingOverlay(page, "OPTIMIZING PLAYER", "Locking fullscreen video...");
         await lockAndPlayVideo(page);
         await hideLoadingOverlay(page);
