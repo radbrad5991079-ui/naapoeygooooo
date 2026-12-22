@@ -685,17 +685,35 @@ async function startEngine() {
         try { await obs.call('StartStream'); } catch (e) {}
     }
 
+    const chromeProfileDir = path.join(os.homedir(), '.chrome-stream-profile');
+    fs.mkdirSync(chromeProfileDir, { recursive: true });
+
+    const useRealChrome = fs.existsSync('/usr/bin/google-chrome');
+
     const args = [
-        '--no-sandbox', '--disable-setuid-sandbox', `--window-size=${RES_W},${RES_H}`,
-        '--window-position=0,0', '--kiosk', '--start-fullscreen',
-        '--autoplay-policy=no-user-gesture-required', '--disable-dev-shm-usage',
-        '--disable-blink-features=AutomationControlled', '--use-gl=egl'
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-infobars',
+        `--window-size=${RES_W},${RES_H}`,
+        '--window-position=0,0',
+        '--kiosk',
+        '--start-fullscreen',
+        '--autoplay-policy=no-user-gesture-required',
+        '--disable-blink-features=AutomationControlled',
+        '--disable-background-timer-throttling',
+        '--disable-renderer-backgrounding',
+        '--disable-backgrounding-occluded-windows'
     ];
 
-    if (PROXY_ENGINE.includes('Cloudflare')) args.push('--proxy-server=socks5://127.0.0.1:40000');
+    if (PROXY_ENGINE.includes('Cloudflare')) {
+        args.push('--proxy-server=socks5://127.0.0.1:40000');
+    }
 
     const ublockPath = path.join(process.cwd(), 'ublock-lite');
-    if (fs.existsSync(path.join(ublockPath, 'manifest.json'))) {
+    if (!useRealChrome && fs.existsSync(path.join(ublockPath, 'manifest.json'))) {
         args.push(`--disable-extensions-except=${ublockPath}`);
         args.push(`--load-extension=${ublockPath}`);
         console.log('[🛡️] uBlock Origin Lite MV3 Extension Loaded!');
@@ -703,7 +721,9 @@ async function startEngine() {
 
     browser = await puppeteer.launch({
         headless: false,
-        defaultViewport: { width: RES_W, height: RES_H },
+        executablePath: useRealChrome ? '/usr/bin/google-chrome' : undefined,
+        userDataDir: chromeProfileDir,
+        defaultViewport: null,
         ignoreDefaultArgs: ['--enable-automation'],
         args
     });
