@@ -534,9 +534,15 @@ async function loadCurrentUrl(reason) {
         });
         if (!page.__httpErrorLoggerAdded) {
             page.__httpErrorLoggerAdded = true;
-            page.on('response', (res) => {
-                if (res.status() >= 400 && !res.url().includes('favicon')) {
-                    console.log(`[HTTP ${res.status()}]`, res.url());
+            page.on('response', async (res) => {
+                const url = res.url();
+                if (res.status() >= 400 && url.includes('.m3u8')) {
+                    const body = await res.text().catch(() => '');
+                    const reqHeaders = res.request().headers();
+                    console.log(`[🚨 M3U8 ${res.status()}]`, url);
+                    console.log('[REQ Referer]:', reqHeaders['referer'] || 'NONE');
+                    console.log('[RES Server]:', res.headers()['server'] || 'NONE');
+                    console.log('[RES Body]:', body.slice(0, 300));
                 }
             });
         }
