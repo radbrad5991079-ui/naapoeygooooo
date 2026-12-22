@@ -524,6 +524,23 @@ async function loadCurrentUrl(reason) {
 
     try { await obs.call('SetCurrentProgramScene', { sceneName: 'WaitingScene' }); } catch (e) {}
     try {
+        // Console aur failed HTTP responses capture karein (har failover par duplicate na ho)
+        page.removeAllListeners('console');
+        page.on('console', (msg) => {
+            const t = msg.text();
+            if (/drm|widevine|eme|license|protected|key|403|error|fail/i.test(t)) {
+                console.log('[CONSOLE]', t);
+            }
+        });
+        if (!page.__httpErrorLoggerAdded) {
+            page.__httpErrorLoggerAdded = true;
+            page.on('response', (res) => {
+                if (res.status() >= 400 && !res.url().includes('favicon')) {
+                    console.log(`[HTTP ${res.status()}]`, res.url());
+                }
+            });
+        }
+
         await page.goto('about:blank');
         await page.bringToFront();
         keepChromeOnTopAndHideOBS();
@@ -696,25 +713,12 @@ async function startEngine() {
         }
     }
 
-    if (obsConnected) {
+    
+
+
+if (obsConnected) {
         try { await obs.call('StartStream'); } catch (e) {}
     }
-
-    const chromeProfileDir = path.join(os.homedir(), '.chrome-stream-profile');
-    fs.mkdirSync(chromeProfileDir, { recursive: true });
-
-    const useRealChrome = fs.existsSync('/usr/bin/google-chrome');
-
-
-
-
-
-
-
-
-
-
-    
 
     const args = [
         '--no-sandbox',
