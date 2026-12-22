@@ -549,8 +549,9 @@ async function loadCurrentUrl(reason) {
             });
             page.on('requestfailed', (req) => {
                 const url = req.url();
-                if (url.includes('.m3u8') || url.includes('wedd') || url.includes('dlstreams')) {
-                    console.log('[❌ REQ FAILED]', url, '->', req.failure()?.errorText);
+                const err = req.failure()?.errorText || '';
+                if (!err.includes('ERR_ABORTED') && (url.includes('m3u8') || url.includes('token') || url.includes('dembed') || url.includes('wedd') || url.includes('dlstreams') || err.includes('SOCKS'))) {
+                    console.log('[❌ REQ FAILED]', url, '->', err);
                 }
             });
         }
@@ -748,12 +749,12 @@ if (obsConnected) {
         args.push('--proxy-server=socks5://127.0.0.1:40000');
     }
 
-    const ublockPath = path.join(process.cwd(), 'ublock-lite');
-    if (fs.existsSync(path.join(ublockPath, 'manifest.json'))) {
-        args.push(`--disable-extensions-except=${ublockPath}`);
-        args.push(`--load-extension=${ublockPath}`);
-        console.log('[🛡️] uBlock Origin Lite MV3 Extension Loaded!');
-    }
+    // const ublockPath = path.join(process.cwd(), 'ublock-lite');
+    // if (fs.existsSync(path.join(ublockPath, 'manifest.json'))) {
+    //     args.push(`--disable-extensions-except=${ublockPath}`);
+    //     args.push(`--load-extension=${ublockPath}`);
+    //     console.log('[🛡️] uBlock Origin Lite MV3 Extension Loaded!');
+    // }
 
     // Official Google Chrome use karein (isme Widevine CDM built-in hota hai)
     const chromePath = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'].find(p => fs.existsSync(p));
