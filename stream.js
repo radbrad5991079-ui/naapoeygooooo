@@ -726,11 +726,18 @@ async function startEngine() {
     const chromePath = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'].find(p => fs.existsSync(p));
     console.log('[🌐] Launching Chrome from:', chromePath || 'Puppeteer Bundled (Widevine missing!)');
 
+    const userDataDir = path.join(process.cwd(), 'chrome-data');
+    fs.mkdirSync(userDataDir, { recursive: true });
+
     browser = await puppeteer.launch({
         headless: false,
         executablePath: chromePath || undefined,
+        userDataDir,
         defaultViewport: null,
-        ignoreDefaultArgs: ['--enable-automation'],
+        ignoreDefaultArgs: [
+            '--enable-automation',
+            '--disable-component-update'
+        ],
         args
     });
 
