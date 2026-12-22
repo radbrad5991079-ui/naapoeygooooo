@@ -185,7 +185,17 @@ function setupOBSConfig() {
         server_port: 4455
     }, null, 2));
 
-    fs.writeFileSync(path.join(profilesDir, 'basic.ini'), `[General]\nName=Untitled\n[Video]\nBaseCX=${RES_W}\nBaseCY=${RES_H}\nOutputCX=${RES_W}\nOutputCY=${RES_H}\nFPSCommon=30\n[Output]\nMode=Advanced\n[AdvOut]\nTrackIndex=1\nRecType=Standard\nEncoder=obs_x264\n[obs_x264]\nbitrate=${BITRATE}\nkeyint_sec=2\npreset=ultrafast\nprofile=main\ntune=zerolatency\n`);
+    fs.writeFileSync(path.join(profilesDir, 'basic.ini'), `[General]\nName=Untitled\n[Video]\nBaseCX=${RES_W}\nBaseCY=${RES_H}\nOutputCX=${RES_W}\nOutputCY=${RES_H}\nFPSCommon=30\n[Output]\nMode=Advanced\nReconnect=true\nRetryDelay=3\nMaxRetries=100\n[AdvOut]\nTrackIndex=1\nRecType=Standard\nEncoder=obs_x264\n`);
+
+    // OBS 30+ x264 settings yahan se read karta hai (warna default 6000 bitrate & keyint 250 lag jata hai)
+    fs.writeFileSync(path.join(profilesDir, 'streamEncoder.json'), JSON.stringify({
+        rate_control: "CBR",
+        bitrate: BITRATE,
+        keyint_sec: 2,
+        preset: "ultrafast",
+        profile: "main",
+        tune: "zerolatency"
+    }, null, 2));
 
     const serviceJson = {
         settings: { server: "rtmp://vsu.okcdn.ru/input/", key: ACTIVE_STREAM_KEY.trim() },
@@ -654,10 +664,23 @@ async function startEngine() {
     obsProcess = spawn('obs', ['--startstreaming', '--minimize-to-tray', '--disable-updater']);
     obsProcess.on('error', (e) => console.error('[OBS Spawn Error]:', e.message));
 
+    let rtmpFailCount = 0;
     obsProcess.stdout.on('data', (data) => {
         const line = data.toString().trim();
         if (line.includes('rtmp') || line.includes('stream') || line.includes('Websocket') || line.includes('output')) {
             console.log(`[OBS]: ${line}`);
+        }
+        if (line.includes("rtmp stream: 'adv_stream'") && line.includes('successful')) {
+            rtmpFailCount = 0;
+        }
+        if (line.includes("rtmp stream: 'adv_stream'") && line.includes('failed:')) {
+            rtmpFailCount++;
+            console.log(`[🚨] OK.ru RTMP Connect Failed (${rtmpFailCount}/3)`);
+            if (rtmpFailCount >= 3) {
+                rtmpFailCount = 0;
+                console.log('[🔄] Restarting engine to reconnect OK.ru RTMP...');
+                if (browser) browser.close().catch(() => {});
+            }
         }
     });
     obsProcess.stderr.on('data', (data) => {
