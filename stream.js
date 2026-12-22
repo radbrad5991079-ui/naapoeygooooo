@@ -536,13 +536,21 @@ async function loadCurrentUrl(reason) {
             page.__httpErrorLoggerAdded = true;
             page.on('response', async (res) => {
                 const url = res.url();
-                if (res.status() >= 400 && url.includes('.m3u8')) {
-                    const body = await res.text().catch(() => '');
-                    const reqHeaders = res.request().headers();
-                    console.log(`[🚨 M3U8 ${res.status()}]`, url);
-                    console.log('[REQ Referer]:', reqHeaders['referer'] || 'NONE');
-                    console.log('[RES Server]:', res.headers()['server'] || 'NONE');
-                    console.log('[RES Body]:', body.slice(0, 300));
+                if (url.includes('.m3u8')) {
+                    const status = res.status();
+                    const ct = res.headers()['content-type'] || 'NONE';
+                    console.log(`[📡 M3U8 ${status}] (${ct})`, url);
+                    if (status >= 400 || ct.includes('text/html')) {
+                        const body = await res.text().catch(() => '');
+                        console.log('[REQ Referer]:', res.request().headers()['referer'] || 'NONE');
+                        console.log('[RES Body]:', body.slice(0, 300));
+                    }
+                }
+            });
+            page.on('requestfailed', (req) => {
+                const url = req.url();
+                if (url.includes('.m3u8') || url.includes('wedd') || url.includes('dlstreams')) {
+                    console.log('[❌ REQ FAILED]', url, '->', req.failure()?.errorText);
                 }
             });
         }
