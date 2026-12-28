@@ -1,5 +1,9 @@
 
 
+
+
+// ====== crichd me popup ata hai leave site, isney tu woo kar deya hai lekin pher ads aty you are human and upper cross k button hai wo nahey dabata ============
+
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
 puppeteer.use(StealthPlugin());
@@ -405,6 +409,25 @@ async function lockAndPlayVideo(p) {
                 setInterval(() => {
                     document.documentElement.style.setProperty('background', '#000', 'important');
                     if (document.body) document.body.style.setProperty('background', '#000', 'important');
+
+                    // Fake "you are human" ad overlay ka cross (X) button auto-click
+                    document.querySelectorAll('div, section, aside').forEach(el => {
+                        if (el.id === 'bot-loading-ui' || el.querySelector('video')) return;
+                        const txt = (el.innerText || '').toLowerCase();
+                        if (txt.includes('you are human') || txt.includes('verify you are human') || txt.includes('confirm you are human')) {
+                            const closeBtn = el.querySelector('button, [class*="close"], [id*="close"], [aria-label*="close" i], span, a');
+                            if (closeBtn) {
+                                const bt = (closeBtn.innerText || '').trim();
+                                if (bt === '×' || bt === 'X' || bt === 'x' || closeBtn.className.toString().toLowerCase().includes('close') || closeBtn.getAttribute('aria-label')) {
+                                    try { closeBtn.click(); } catch (e) {}
+                                }
+                            }
+                            const st = window.getComputedStyle(el);
+                            if (st.position === 'fixed' || st.position === 'absolute') {
+                                el.style.setProperty('display', 'none', 'important');
+                            }
+                        }
+                    });
 
                     const v = document.querySelector('video');
                     if (v) {
