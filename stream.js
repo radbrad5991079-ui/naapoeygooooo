@@ -312,12 +312,13 @@ async function setupPageProtections(p) {
             else netStats.segmentErrorCount++;
         });
 
-        // Auto-accept Chrome native dialogs (especially "Leave site?" beforeunload popup)
+        // Sirf "Leave site?" (beforeunload) popup ko auto-click (Leave) karne ke liye
         p.on('dialog', async (dialog) => {
-            try {
-                console.log(`[🛡️] Auto-handled dialog (${dialog.type()}): ${dialog.message()}`);
-                await dialog.accept();
-            } catch (e) {}
+            if (dialog.type() === 'beforeunload') {
+                await dialog.accept().catch(() => {});
+            } else {
+                await dialog.dismiss().catch(() => {});
+            }
         });
 
         await p.evaluateOnNewDocument(() => {
@@ -325,22 +326,6 @@ async function setupPageProtections(p) {
             window.alert = () => {};
             window.confirm = () => true;
             window.prompt = () => null;
-
-            // Block "Leave site?" (beforeunload) popups on main page & iframes
-            try {
-                Object.defineProperty(window, 'onbeforeunload', {
-                    get: () => null,
-                    set: () => {},
-                    configurable: false
-                });
-            } catch (e) {}
-
-            const origAddEventListener = EventTarget.prototype.addEventListener;
-            EventTarget.prototype.addEventListener = function(type, listener, options) {
-                if (typeof type === 'string' && type.toLowerCase() === 'beforeunload') return;
-                return origAddEventListener.call(this, type, listener, options);
-            };
-
             const style = document.createElement('style');
             style.textContent = `html, body { background-color: #000 !important; overflow: hidden !important; margin: 0 !important; }`;
             document.documentElement.appendChild(style);
@@ -559,13 +544,8 @@ async function loadCurrentUrl(reason) {
 
     try { await obs.call('SetCurrentProgramScene', { sceneName: 'WaitingScene' }); } catch (e) {}
     try {
-        // Safety: clear any existing beforeunload handlers on all frames before navigating
-        for (const frame of page.frames()) {
-            try { await frame.evaluate(() => { window.onbeforeunload = null; }); } catch (e) {}
-        }
-        await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
+        await page.goto('about:blank');
         await page.bringToFront();
-        
         keepChromeOnTopAndHideOBS();
         await showLoadingOverlay(page, "CONNECTING STREAM", `Server ${currentUrlIndex + 1} of ${urlList.length}`);
         await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -943,6 +923,7 @@ if (totalRequestedMs === null) {
         }
     }
 })();
+
 
 
 
